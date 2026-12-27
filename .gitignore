@@ -1,0 +1,11 @@
+# Generated data is distributed by GitHub Releases, not repeated in Git history.
+/banks/
+/banks-report.json
+/source-data/
+/dist/
+/banks-next/
+/banks-next-report.json
+/.venv/
+__pycache__/
+*.py[cod]
+.DS_Store

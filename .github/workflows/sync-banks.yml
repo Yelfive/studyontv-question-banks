@@ -1,0 +1,140 @@
+name: Sync and release StudyOnTV banks
+on:
+  schedule:
+    - cron: '17 2 * * *' # Beijing 10:17
+  workflow_dispatch:
+    inputs:
+      preview_only:
+        description: Build/validate artifacts without publishing
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - 'convert.py'
+      - 'validate.py'
+      - 'scripts/**'
+      - 'tools/**'
+      - 'requirements.txt'
+      - 'SOURCE-LICENSE.txt'
+      - '.github/workflows/sync-banks.yml'
+
+permissions:
+  contents: read
+concurrency:
+  group: sync-studyontv-banks
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Fetch upstream data at immutable commit
+        run: bash scripts/fetch-upstream.sh
+      - name: Check whether release already exists
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW: ${{ inputs.preview_only }}
+        run: |
+          set -euo pipefail
+          python scripts/release.py fingerprint > release-plan.json
+          tag=$(python -c 'import json;print(json.load(open("release-plan.json"))["tag"])')
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [[ "$PREVIEW" != true ]]; then
+            # An exact tag check; non-404 errors fail instead of silently rebuilding.
+            if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > release-existing.json 2> release-error.txt; then
+              if [[ "$(python -c 'import json;print(json.load(open("release-existing.json"))["draft"])')" == False ]]; then
+                echo "Already released: $tag"
+                echo "build=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            elif ! grep -q 'HTTP 404' release-error.txt; then
+              cat release-error.txt >&2
+              exit 1
+            fi
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v7.2.0
+        if: steps.plan.outputs.build == 'true'
+        with:
+          node-version: '24'
+      - name: Install offline figure renderer and CJK fonts
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y librsvg2-bin fonts-noto-cjk
+      - name: Convert, validate and package
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          python convert.py --images
+          python validate.py
+          python scripts/release.py package
+      - uses: actions/upload-artifact@v7.0.2
+        if: steps.plan.outputs.build == 'true'
+        with:
+          name: studyontv-release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: needs.build.outputs.build == 'true' && inputs.preview_only != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: studyontv-release
+          path: dist
+      - name: Check and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^taxonomy-[0-9a-f]{20}$ ]]
+          cd dist
+          sha256sum --check SHA256SUMS.txt
+          test "$(jq -r .tag release-manifest.json)" = "$TAG"
+          fingerprint=$(jq -r .fingerprint release-manifest.json)
+          upstream=$(jq -r .source_revision release-manifest.json)
+          title="StudyOnTV banks (${upstream:0:12})"
+          # Recovery after an interrupted upload: only modify a matching draft.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,body > existing.json 2> error.txt; then
+            if [[ "$(jq -r .isDraft existing.json)" == false ]]; then
+              echo "Already released: $TAG"
+              exit 0
+            fi
+            jq -er '.body' existing.json | grep -Fq "Build fingerprint: $fingerprint"
+          else
+            grep -Eq 'release not found|HTTP 404' error.txt || { cat error.txt >&2; exit 1; }
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "$title" --notes-file release-notes.md
+          fi
+          # The checksum manifest lists exactly the intended assets, not temporary files.
+          mapfile -t assets < <(awk '{print $2}' SHA256SUMS.txt)
+          assets+=(SHA256SUMS.txt)
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets > uploaded.json
+          python3 - <<'PY'
+          import json, pathlib
+          expected = {line.split()[1] for line in pathlib.Path('SHA256SUMS.txt').read_text().splitlines()} | {'SHA256SUMS.txt'}
+          actual = {a['name']: a['size'] for a in json.loads(pathlib.Path('uploaded.json').read_text())['assets']}
+          assert set(actual) == expected, 'Unexpected or missing release assets'
+          assert all(pathlib.Path(name).stat().st_size == actual[name] for name in expected), 'Release asset size mismatch'
+          PY
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,isDraft
